@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
 
@@ -46,7 +47,8 @@ async function runHttpUploadFlow(options) {
     browserProfilePath = null,
     headlessFingerprint = 'native',
     releasesDir = path.join(projectRoot, 'releases'),
-    tempExtractDir = path.join(releasesDir, '.tmp-extract'),
+    // Each run extracts into its own folder: two releases processed at the same time must not delete each other's files.
+    tempExtractDir = path.join(releasesDir, `.tmp-extract-${crypto.randomUUID()}`),
     onLog = (message) => console.log(message),
     onProgress = null,
   } = options;

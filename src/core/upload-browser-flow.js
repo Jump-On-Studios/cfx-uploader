@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
 
@@ -34,7 +35,8 @@ async function runBrowserUploadFlow(options) {
     deleteOldestVersionWhenCapped,
     maxPrereleaseVersionsToKeep,
     releasesDir = path.join(projectRoot, 'releases'),
-    tempExtractDir = path.join(releasesDir, '.tmp-extract'),
+    // Each run extracts into its own folder: two releases processed at the same time must not delete each other's files.
+    tempExtractDir = path.join(releasesDir, `.tmp-extract-${crypto.randomUUID()}`),
   } = options;
 
   let browser = null;

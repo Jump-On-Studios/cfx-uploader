@@ -82,6 +82,37 @@ test('never downloads the release ZIP asset', async () => {
   }
 });
 
+test('does not delete the extracted files of another upload running at the same time', async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cfx-release-zip-'));
+  const manifest = 'fx_version "cerulean"\ngame "rdr3"\nversion "1.0.0"\n';
+  // Files extracted by another release in progress, in the folder all the runs used to share.
+  const otherRunFile = path.join(workDir, 'releases', '.tmp-extract', 'Jump-On-Studios-RedM-Stable-abc123', 'kd_stable', 'fxmanifest.lua');
+  await fs.mkdir(path.dirname(otherRunFile), { recursive: true });
+  await fs.writeFile(otherRunFile, manifest);
+  try {
+    await withMockedFetch((request) => {
+      if (request.url.endsWith('/releases/tags/v2.17.0')) return json(RELEASE);
+      if (request.url === RELEASE.zipball_url) {
+        return new Response(zipBuffer({
+          'Jump-On-Studios-RedM-jo_libs-abc123/cfx_uploader.json': JSON.stringify({ portalName: 'RedM - jo_libs', foldersToZip: ['jo_libs'] }),
+          'Jump-On-Studios-RedM-jo_libs-abc123/jo_libs/fxmanifest.lua': manifest,
+        }));
+      }
+      throw new Error(`Unexpected request: ${request.method} ${request.url}`);
+    }, async () => {
+      // The flow extracts the release, then stops on the version mismatch and cleans up after itself.
+      await assert.rejects(
+        runHttpUploadFlow({ projectRoot: workDir, repository: REPOSITORY, releaseTag: 'v2.17.0', onLog: () => {} }),
+        /Release tag version mismatch/,
+      );
+    });
+    assert.equal(await fs.readFile(otherRunFile, 'utf8'), manifest);
+    assert.deepEqual(await fs.readdir(path.join(workDir, 'releases')), ['.tmp-extract']);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
+
 test('attaches the ZIP to a release that has none', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cfx-attach-'));
   const zipPath = path.join(directory, 'jo_chest.zip');
