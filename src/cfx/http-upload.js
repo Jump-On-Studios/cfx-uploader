@@ -2,15 +2,12 @@ const fs = require('fs/promises');
 const { cfxJson, cfxFetch, isTimeoutError, readResponseBody } = require('./http-session');
 const { getAssetDetails } = require('./http-assets');
 
-const DEFAULT_CHUNK_COUNT = 4;
 const DEFAULT_CHANGELOG = 'Automated upload from cfx-uploader.';
 const DEFAULT_POLL_TIMEOUT_MS = 120000;
 const DEFAULT_POLL_INTERVAL_MS = 3000;
 const POLL_REQUEST_TIMEOUT_MS = 15000;
-const CHUNK_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
-const UPLOAD_STREAM_SLICE_BYTES = 64 * 1024;
-const CHUNK_UPLOAD_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000];
-const UPLOAD_PROGRESS_STEP_PERCENT = 5;
+const PART_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+const PART_UPLOAD_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000];
 const MAX_VERSIONS_ERROR_CODE = 'MAX_VERSIONS_REACHED';
 const MAX_VERSIONS_MESSAGE = 'CFX asset has reached the maximum of 5 versions. Enable deleteOldestVersionWhenCapped to delete the oldest version automatically.';
 const VERSION_EXISTS_ERROR_CODE = 'CFX_VERSION_EXISTS';
@@ -38,29 +35,7 @@ function assertVersionDoesNotExist(assetDetails, version) {
   }
 }
 
-function splitIntoChunks(buffer, targetChunkCount = DEFAULT_CHUNK_COUNT) {
-  const chunkCount = Math.max(1, Math.min(targetChunkCount, buffer.length || 1));
-  const chunkSize = Math.ceil(buffer.length / chunkCount);
-  const chunks = [];
-
-  for (let chunkId = 0; chunkId < chunkCount; chunkId += 1) {
-    const start = chunkId * chunkSize;
-    const end = Math.min(start + chunkSize, buffer.length);
-    const chunk = buffer.subarray(start, end);
-
-    if (chunk.length > 0) {
-      chunks.push({ chunkId, chunk });
-    }
-  }
-
-  return {
-    chunks,
-    chunkCount: chunks.length,
-    chunkSize,
-  };
-}
-
-async function createReUpload(session, assetId, metadata, chunkPlan, changelog = DEFAULT_CHANGELOG, releaseCandidate = false) {
+async function createReUpload(session, assetId, metadata, changelog = DEFAULT_CHANGELOG, releaseCandidate = false) {
   const path = `/v1/assets/${assetId}/re-upload`;
   const response = await cfxFetch(session, path, {
     method: 'POST',
@@ -69,9 +44,6 @@ async function createReUpload(session, assetId, metadata, chunkPlan, changelog =
     },
     body: JSON.stringify({
       name: metadata.portalName,
-      chunk_count: chunkPlan.chunkCount,
-      chunk_size: chunkPlan.chunkSize,
-      total_size: metadata.totalSize,
       original_file_name: metadata.fileName,
       release_candidate: Boolean(releaseCandidate),
       version: metadata.version,
@@ -242,7 +214,6 @@ async function createReUploadWithCapHandling(session, options) {
   const {
     assetId,
     metadata,
-    chunkPlan,
     changelog,
     releaseCandidate,
     deleteOldestVersionWhenCapped,
@@ -251,7 +222,7 @@ async function createReUploadWithCapHandling(session, options) {
 
   try {
     return {
-      createPayload: await createReUpload(session, assetId, metadata, chunkPlan, changelog, releaseCandidate),
+      createPayload: await createReUpload(session, assetId, metadata, changelog, releaseCandidate),
       deletedVersion: null,
     };
   } catch (error) {
@@ -269,65 +240,22 @@ async function createReUploadWithCapHandling(session, options) {
     });
 
     return {
-      createPayload: await createReUpload(session, assetId, metadata, chunkPlan, changelog, releaseCandidate),
+      createPayload: await createReUpload(session, assetId, metadata, changelog, releaseCandidate),
       deletedVersion,
     };
   }
 }
 
-/**
- * Serialize a FormData body and expose it as a stream that reports sent bytes.
- * @param {FormData} form
- * @param {(sentBytes: number, totalBytes: number) => void} onBytesSent
- */
-async function createTrackedMultipartBody(form, onBytesSent) {
-  const serialized = new Response(form);
-  const contentType = serialized.headers.get('content-type');
-  const bytes = new Uint8Array(await serialized.arrayBuffer());
-  let offset = 0;
-
-  const body = new ReadableStream({
-    pull(controller) {
-      if (offset >= bytes.length) {
-        controller.close();
-        return;
-      }
-
-      const end = Math.min(offset + UPLOAD_STREAM_SLICE_BYTES, bytes.length);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-      onBytesSent(offset, bytes.length);
-    },
+async function cfxPostJson(session, path, payload) {
+  const response = await cfxFetch(session, path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
   });
-
-  return {
-    body,
-    headers: {
-      'Content-Type': contentType,
-      'Content-Length': String(bytes.length),
-    },
-  };
-}
-
-async function uploadChunkOnce(session, assetId, versionId, chunkId, chunk, onBytesSent = null) {
-  const form = new FormData();
-  form.set('chunk_id', String(chunkId));
-  form.set('chunk', new Blob([chunk], { type: 'application/octet-stream' }), 'blob');
-
-  const requestOptions = { method: 'POST', body: form, timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS };
-  if (typeof onBytesSent === 'function') {
-    const tracked = await createTrackedMultipartBody(form, onBytesSent);
-    requestOptions.body = tracked.body;
-    requestOptions.headers = tracked.headers;
-    requestOptions.duplex = 'half';
-  }
-
-  const response = await cfxFetch(session, `/v1/assets/${assetId}/versions/${versionId}/upload-chunk`, requestOptions);
-
   const body = await readResponseBody(response);
 
   if (!response.ok) {
-    const error = new Error(`Chunk upload failed for chunk_id=${chunkId} (${response.status}): ${body}`);
+    const error = new Error(`POST ${session.apiOrigin}${path} failed (${response.status}): ${body}`);
     error.status = response.status;
     throw error;
   }
@@ -336,46 +264,95 @@ async function uploadChunkOnce(session, assetId, versionId, chunkId, chunk, onBy
 }
 
 /**
- * Whether a failed chunk upload is worth sending again: server errors (the CDN in front of CFX returns transient 5xx), rate limits, timeouts and network errors.
- * @param {Error & { status?: number, isCfxAuthError?: boolean }} error
+ * Ask CFX for presigned S3 multipart URLs covering the whole file.
+ * @returns {Promise<{ parts: { part_number: number, url: string, byte_range_start: number, byte_range_end: number }[] }>}
  */
-function isRetryableChunkError(error) {
-  if (!error || error.isCfxAuthError) {
+async function beginUpload(session, assetId, versionId, size) {
+  const payload = await cfxPostJson(session, `/v1/assets/${assetId}/versions/${versionId}/upload`, { size });
+
+  if (!Array.isArray(payload.parts) || payload.parts.length === 0) {
+    throw new Error(`CFX upload response missing parts: ${JSON.stringify(payload)}`);
+  }
+
+  return payload;
+}
+
+async function finalizeUpload(session, assetId, versionId, uploadedParts) {
+  return cfxPostJson(session, `/v1/assets/${assetId}/versions/${versionId}/upload/finalize`, { uploaded_parts: uploadedParts });
+}
+
+/**
+ * PUT one part to its presigned S3 URL and return the ETag CFX needs to finalize. The URL carries its own auth, so no CFX cookies are sent.
+ */
+async function uploadPartOnce(part, data) {
+  let response;
+  try {
+    response = await fetch(part.url, {
+      method: 'PUT',
+      body: data,
+      signal: AbortSignal.timeout(PART_UPLOAD_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      const timeoutError = new Error(`Part upload timed out for part_number=${part.part_number}`);
+      timeoutError.code = 'ETIMEDOUT';
+      timeoutError.name = 'TimeoutError';
+      throw timeoutError;
+    }
+    throw error;
+  }
+
+  const body = await readResponseBody(response);
+
+  if (!response.ok) {
+    const error = new Error(`Part upload failed for part_number=${part.part_number} (${response.status}): ${body}`);
+    error.status = response.status;
+    throw error;
+  }
+
+  const etag = response.headers.get('etag');
+  if (!etag) {
+    throw new Error(`Part upload for part_number=${part.part_number} returned no ETag`);
+  }
+
+  return { part_number: part.part_number, etag };
+}
+
+/**
+ * Whether a failed part upload is worth sending again: server errors, rate limits, timeouts and network errors.
+ * @param {Error & { status?: number }} error
+ */
+function isRetryableUploadError(error) {
+  if (!error) {
     return false;
   }
   if (typeof error.status === 'number') {
     return error.status >= 500 || error.status === 408 || error.status === 429;
   }
   // fetch() rejects with a TypeError on network failures (reset, DNS, TLS).
-  return isTimeoutError(error) || error.name === 'TypeError';
+  return isTimeoutError(error) || error.name === 'TimeoutError' || error.name === 'TypeError';
 }
 
 /**
- * Upload one chunk, sending it again after transient failures. The body is rebuilt on each attempt because a streamed body can only be read once.
+ * Upload one part, sending it again after transient failures.
  * @param {{ retryDelaysMs?: number[] }} [options]
  */
-async function uploadChunk(session, assetId, versionId, chunkId, chunk, onBytesSent = null, options = {}) {
-  const retryDelaysMs = options.retryDelaysMs || CHUNK_UPLOAD_RETRY_DELAYS_MS;
+async function uploadPart(part, data, options = {}) {
+  const retryDelaysMs = options.retryDelaysMs || PART_UPLOAD_RETRY_DELAYS_MS;
 
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await uploadChunkOnce(session, assetId, versionId, chunkId, chunk, onBytesSent);
+      return await uploadPartOnce(part, data);
     } catch (error) {
-      if (attempt >= retryDelaysMs.length || !isRetryableChunkError(error)) {
+      if (attempt >= retryDelaysMs.length || !isRetryableUploadError(error)) {
         throw error;
       }
       const delayMs = retryDelaysMs[attempt];
       const reason = error.status ? `HTTP ${error.status}` : (error.code || error.name || 'error');
-      console.warn(`Chunk upload failed for chunk_id=${chunkId} (${reason}), retrying in ${delayMs}ms (attempt ${attempt + 2}/${retryDelaysMs.length + 1})`);
+      console.warn(`Part upload failed for part_number=${part.part_number} (${reason}), retrying in ${delayMs}ms (attempt ${attempt + 2}/${retryDelaysMs.length + 1})`);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
-}
-
-async function completeUpload(session, assetId, versionId) {
-  return cfxJson(session, `/v1/assets/${assetId}/versions/${versionId}/complete-upload`, {
-    method: 'POST',
-  });
 }
 
 function summarizeAssetState(assetDetails, versionId) {
@@ -491,13 +468,11 @@ async function uploadZipVersionHttp(session, options) {
   assertVersionDoesNotExist(latestAssetDetails || assetDetails, preparedMetadata.version);
 
   const zipBuffer = await fs.readFile(zipPath);
-  const chunkPlan = splitIntoChunks(zipBuffer);
 
-  console.log(`Creating HTTP upload: version=${preparedMetadata.version}, chunks=${chunkPlan.chunkCount}, chunk_size=${chunkPlan.chunkSize}, release_candidate=${Boolean(releaseCandidate)}`);
+  console.log(`Creating HTTP upload: version=${preparedMetadata.version}, size=${zipBuffer.length}, release_candidate=${Boolean(releaseCandidate)}`);
   const { createPayload, deletedVersion } = await createReUploadWithCapHandling(session, {
     assetId: asset.id,
     metadata: preparedMetadata,
-    chunkPlan,
     changelog,
     releaseCandidate,
     deleteOldestVersionWhenCapped,
@@ -506,47 +481,38 @@ async function uploadZipVersionHttp(session, options) {
   const versionId = createPayload.version_id;
 
   const totalBytes = zipBuffer.length;
-  let completedBytes = 0;
-  let lastReportedPercent = -1;
-  const reportUploadProgress = (chunkId, uploadedBytes) => {
+  const { parts } = await beginUpload(session, asset.id, versionId, totalBytes);
+  const reportUploadProgress = (partIndex, uploadedBytes) => {
     if (typeof onUploadProgress !== 'function') {
       return;
     }
 
-    const percent = totalBytes > 0 ? Math.floor((uploadedBytes / totalBytes) * 100) : 100;
-    if (percent !== 100 && percent - lastReportedPercent < UPLOAD_PROGRESS_STEP_PERCENT) {
-      return;
-    }
-    if (percent === lastReportedPercent) {
-      return;
-    }
-
-    lastReportedPercent = percent;
     Promise.resolve(onUploadProgress({
-      chunkIndex: chunkId + 1,
-      chunkCount: chunkPlan.chunkCount,
+      chunkIndex: partIndex + 1,
+      chunkCount: parts.length,
       uploadedBytes,
       totalBytes,
-      percent,
+      percent: totalBytes > 0 ? Math.floor((uploadedBytes / totalBytes) * 100) : 100,
     })).catch(() => {});
   };
 
-  for (const { chunkId, chunk } of chunkPlan.chunks) {
-    console.log(`Uploading chunk ${chunkId + 1}/${chunkPlan.chunkCount} (${chunk.length} bytes)`);
-    await uploadChunk(session, asset.id, versionId, chunkId, chunk, (sentBytes, bodyBytes) => {
-      // The multipart envelope adds a few bytes; scale back to the ZIP chunk size.
-      const sentChunkBytes = Math.floor((sentBytes / bodyBytes) * chunk.length);
-      reportUploadProgress(chunkId, completedBytes + sentChunkBytes);
-    });
-    completedBytes += chunk.length;
+  const uploadedParts = [];
+  let completedBytes = 0;
+  for (const [partIndex, part] of parts.entries()) {
+    // byte_range_end is exclusive, as in the portal's File.slice() call.
+    const data = zipBuffer.subarray(part.byte_range_start, part.byte_range_end);
+    console.log(`Uploading part ${partIndex + 1}/${parts.length} (${data.length} bytes)`);
+    uploadedParts.push(await uploadPart(part, data));
+    completedBytes += data.length;
+    reportUploadProgress(partIndex, completedBytes);
   }
 
   if (typeof onFinalizeStart === 'function') {
     await onFinalizeStart({ versionId });
   }
 
-  console.log('Completing HTTP upload');
-  await completeUpload(session, asset.id, versionId);
+  console.log('Finalizing HTTP upload');
+  await finalizeUpload(session, asset.id, versionId, uploadedParts);
 
   console.log('Polling CFX asset until ACTIVE');
   let finalAsset;
@@ -571,16 +537,14 @@ async function uploadZipVersionHttp(session, options) {
 }
 
 module.exports = {
-  DEFAULT_CHUNK_COUNT,
   DEFAULT_CHANGELOG,
   MAX_VERSIONS_ERROR_CODE,
   MAX_VERSIONS_MESSAGE,
   VERSION_EXISTS_ERROR_CODE,
   POLL_TIMEOUT_ERROR_CODE,
   getVersionStatus,
-  isRetryableChunkError,
-  splitIntoChunks,
-  uploadChunk,
+  isRetryableUploadError,
+  uploadPart,
   resolveVersionToDeleteForCap,
   uploadZipVersionHttp,
 };

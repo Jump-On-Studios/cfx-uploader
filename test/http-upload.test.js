@@ -41,53 +41,68 @@ test('refuses to upload a version that already exists, without sending anything'
   }
 });
 
-test('retries a chunk after a transient 503 and rebuilds the body', async () => {
-  const { uploadChunk } = require('../src/cfx/http-upload');
+const testSession = () => createCfxHttpSessionFromCookies([{ name: 'session', value: 'test' }]);
+
+test('uploads a new version through presigned S3 parts and finalizes with their ETags', async () => {
+  const fs = require('node:fs/promises');
+  const os = require('node:os');
+  const path = require('node:path');
+  const zipPath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'cfx-upload-')), 'test.zip');
+  await fs.writeFile(zipPath, Buffer.from('0123456789'));
+
   const originalFetch = global.fetch;
-  const originalWarn = console.warn;
-  const bodies = [];
+  const originalLog = console.log;
+  const calls = [];
+  let detailsCalls = 0;
   try {
-    console.warn = () => {};
+    console.log = () => {};
     global.fetch = async (url, init = {}) => {
-      bodies.push(await new Response(init.body).text());
-      if (bodies.length < 3) {
-        return new Response('<H1>Internal Server Error - Write</H1>', { status: 503 });
+      const method = init.method || 'GET';
+      const target = String(url);
+      calls.push({ method, target, body: init.body });
+      if (target.startsWith('https://s3.test/')) {
+        return new Response('', { status: 200, headers: { ETag: `"etag-${target.slice(-1)}"` } });
       }
-      return new Response('{"ok":true}', { status: 200 });
+      if (target.endsWith('/re-upload')) {
+        return new Response(JSON.stringify({ asset_id: 7, version_id: 70 }), { status: 200 });
+      }
+      if (target.endsWith('/versions/70/upload')) {
+        return new Response(JSON.stringify({ parts: [
+          { part_number: 1, url: 'https://s3.test/p1', byte_range_start: 0, byte_range_end: 6 },
+          { part_number: 2, url: 'https://s3.test/p2', byte_range_start: 6, byte_range_end: 10 },
+        ] }), { status: 200 });
+      }
+      if (target.endsWith('/upload/finalize')) {
+        return new Response('{}', { status: 200 });
+      }
+      detailsCalls += 1;
+      const versions = detailsCalls > 1 ? [{ id: 70, version: '2.0.0', state: 'active' }] : [];
+      return new Response(JSON.stringify({ id: 7, name: 'jo_test', state: 'active', versions }), { status: 200 });
     };
 
-    const result = await uploadChunk(createCfxHttpSessionFromCookies([{ name: 'session', value: 'test' }]), 1, 2, 0, Buffer.from('chunk-data'), () => {}, { retryDelaysMs: [0, 0, 0] });
+    await uploadZipVersionHttp(testSession(), {
+      asset: { id: 7, name: 'jo_test' },
+      assetDetails: null,
+      metadata: { version: '2.0.0', fileName: 'test.zip' },
+      zipPath,
+    });
 
-    assert.deepEqual(result, { ok: true });
-    assert.equal(bodies.length, 3);
-    for (const body of bodies) {
-      assert.match(body, /chunk-data/);
-    }
+    const reUpload = JSON.parse(calls.find((call) => call.target.endsWith('/re-upload')).body);
+    assert.equal(reUpload.chunk_count, undefined);
+    assert.equal(JSON.parse(calls.find((call) => call.target.endsWith('/versions/70/upload')).body).size, 10);
+    const puts = calls.filter((call) => call.method === 'PUT');
+    assert.deepEqual(puts.map((call) => Buffer.from(call.body).toString()), ['012345', '6789']);
+    assert.deepEqual(JSON.parse(calls.find((call) => call.target.endsWith('/upload/finalize')).body), {
+      uploaded_parts: [{ part_number: 1, etag: '"etag-1"' }, { part_number: 2, etag: '"etag-2"' }],
+    });
   } finally {
     global.fetch = originalFetch;
-    console.warn = originalWarn;
+    console.log = originalLog;
   }
 });
 
-test('does not retry a chunk rejected with a client error', async () => {
-  const { uploadChunk } = require('../src/cfx/http-upload');
-  const originalFetch = global.fetch;
-  let calls = 0;
-  try {
-    global.fetch = async () => {
-      calls += 1;
-      return new Response('bad chunk', { status: 400 });
-    };
-
-    await assert.rejects(uploadChunk(createCfxHttpSessionFromCookies([{ name: 'session', value: 'test' }]), 1, 2, 0, Buffer.from('x'), null, { retryDelaysMs: [0, 0] }), /\(400\)/);
-    assert.equal(calls, 1);
-  } finally {
-    global.fetch = originalFetch;
-  }
-});
-
-test('gives up after the last retry', async () => {
-  const { uploadChunk } = require('../src/cfx/http-upload');
+test('retries a part after a transient 503', async () => {
+  const { uploadPart } = require('../src/cfx/http-upload');
   const originalFetch = global.fetch;
   const originalWarn = console.warn;
   let calls = 0;
@@ -95,13 +110,31 @@ test('gives up after the last retry', async () => {
     console.warn = () => {};
     global.fetch = async () => {
       calls += 1;
-      return new Response('down', { status: 503 });
+      return calls < 3 ? new Response('busy', { status: 503 }) : new Response('', { status: 200, headers: { ETag: '"ok"' } });
     };
 
-    await assert.rejects(uploadChunk(createCfxHttpSessionFromCookies([{ name: 'session', value: 'test' }]), 1, 2, 0, Buffer.from('x'), null, { retryDelaysMs: [0, 0] }), /\(503\)/);
+    const result = await uploadPart({ part_number: 1, url: 'https://s3.test/p1' }, Buffer.from('x'), { retryDelaysMs: [0, 0, 0] });
+    assert.deepEqual(result, { part_number: 1, etag: '"ok"' });
     assert.equal(calls, 3);
   } finally {
     global.fetch = originalFetch;
     console.warn = originalWarn;
+  }
+});
+
+test('does not retry a part rejected with a client error', async () => {
+  const { uploadPart } = require('../src/cfx/http-upload');
+  const originalFetch = global.fetch;
+  let calls = 0;
+  try {
+    global.fetch = async () => {
+      calls += 1;
+      return new Response('SignatureDoesNotMatch', { status: 403 });
+    };
+
+    await assert.rejects(uploadPart({ part_number: 1, url: 'https://s3.test/p1' }, Buffer.from('x'), { retryDelaysMs: [0, 0] }), /\(403\)/);
+    assert.equal(calls, 1);
+  } finally {
+    global.fetch = originalFetch;
   }
 });
