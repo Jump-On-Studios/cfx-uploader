@@ -9,6 +9,7 @@ const DEFAULT_POLL_INTERVAL_MS = 3000;
 const POLL_REQUEST_TIMEOUT_MS = 15000;
 const CHUNK_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 const UPLOAD_STREAM_SLICE_BYTES = 64 * 1024;
+const CHUNK_UPLOAD_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000];
 const UPLOAD_PROGRESS_STEP_PERCENT = 5;
 const MAX_VERSIONS_ERROR_CODE = 'MAX_VERSIONS_REACHED';
 const MAX_VERSIONS_MESSAGE = 'CFX asset has reached the maximum of 5 versions. Enable deleteOldestVersionWhenCapped to delete the oldest version automatically.';
@@ -308,7 +309,7 @@ async function createTrackedMultipartBody(form, onBytesSent) {
   };
 }
 
-async function uploadChunk(session, assetId, versionId, chunkId, chunk, onBytesSent = null) {
+async function uploadChunkOnce(session, assetId, versionId, chunkId, chunk, onBytesSent = null) {
   const form = new FormData();
   form.set('chunk_id', String(chunkId));
   form.set('chunk', new Blob([chunk], { type: 'application/octet-stream' }), 'blob');
@@ -326,10 +327,49 @@ async function uploadChunk(session, assetId, versionId, chunkId, chunk, onBytesS
   const body = await readResponseBody(response);
 
   if (!response.ok) {
-    throw new Error(`Chunk upload failed for chunk_id=${chunkId} (${response.status}): ${body}`);
+    const error = new Error(`Chunk upload failed for chunk_id=${chunkId} (${response.status}): ${body}`);
+    error.status = response.status;
+    throw error;
   }
 
   return body ? JSON.parse(body) : {};
+}
+
+/**
+ * Whether a failed chunk upload is worth sending again: server errors (the CDN in front of CFX returns transient 5xx), rate limits, timeouts and network errors.
+ * @param {Error & { status?: number, isCfxAuthError?: boolean }} error
+ */
+function isRetryableChunkError(error) {
+  if (!error || error.isCfxAuthError) {
+    return false;
+  }
+  if (typeof error.status === 'number') {
+    return error.status >= 500 || error.status === 408 || error.status === 429;
+  }
+  // fetch() rejects with a TypeError on network failures (reset, DNS, TLS).
+  return isTimeoutError(error) || error.name === 'TypeError';
+}
+
+/**
+ * Upload one chunk, sending it again after transient failures. The body is rebuilt on each attempt because a streamed body can only be read once.
+ * @param {{ retryDelaysMs?: number[] }} [options]
+ */
+async function uploadChunk(session, assetId, versionId, chunkId, chunk, onBytesSent = null, options = {}) {
+  const retryDelaysMs = options.retryDelaysMs || CHUNK_UPLOAD_RETRY_DELAYS_MS;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await uploadChunkOnce(session, assetId, versionId, chunkId, chunk, onBytesSent);
+    } catch (error) {
+      if (attempt >= retryDelaysMs.length || !isRetryableChunkError(error)) {
+        throw error;
+      }
+      const delayMs = retryDelaysMs[attempt];
+      const reason = error.status ? `HTTP ${error.status}` : (error.code || error.name || 'error');
+      console.warn(`Chunk upload failed for chunk_id=${chunkId} (${reason}), retrying in ${delayMs}ms (attempt ${attempt + 2}/${retryDelaysMs.length + 1})`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 async function completeUpload(session, assetId, versionId) {
@@ -538,7 +578,9 @@ module.exports = {
   VERSION_EXISTS_ERROR_CODE,
   POLL_TIMEOUT_ERROR_CODE,
   getVersionStatus,
+  isRetryableChunkError,
   splitIntoChunks,
+  uploadChunk,
   resolveVersionToDeleteForCap,
   uploadZipVersionHttp,
 };
